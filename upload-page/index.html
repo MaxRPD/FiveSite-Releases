@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Send survey footage</title>
+<link rel="stylesheet" href="upload.css">
+</head>
+<body>
+<div id="app"><noscript>This page needs JavaScript turned on.</noscript></div>
+<script type="module">
+  import { CONFIG } from './config.js';
+  import { startUploadPage } from './upload.js';
+  const linkId = () => decodeURIComponent(location.hash.replace(/^#\/?/, '')).trim();
+  let page = startUploadPage(document.getElementById('app'), { ...CONFIG, linkId: linkId() });
+  addEventListener('hashchange', () => { page = startUploadPage(document.getElementById('app'), { ...CONFIG, linkId: linkId() }); });
+  // leaving while videos are going up asks first
+  addEventListener('beforeunload', (e) => { if (document.querySelector('.up-sending') && !document.querySelector('.up-done')) { e.preventDefault(); e.returnValue = ''; } });
+</script>
+</body>
+</html>
