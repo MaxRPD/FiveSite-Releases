@@ -4,9 +4,11 @@
 //
 // The link is  <page>#<link id>. The page shows who is asking, then takes the
 // sender's name and the 8-character code they were given. A right code lets
-// them choose videos or whole folders (5 GB in all), each with its job number:
-// read from the folder or file name where it starts with one (as the office's
-// own folders do: "12345 High Street"), else typed. They go up in 6 MB pieces straight to the
+// them add jobs (5 GB in all): each folder, or each batch of videos, dropped or
+// chosen becomes a job of its own, shown as a section that opens and closes,
+// with its job number at the top: read from the folder or file name where it
+// starts with one (as the office's own folders do: "12345 High Street"), else
+// typed. A folder holding several job folders becomes one job each. They go up in 6 MB pieces straight to the
 // team's private footage store, carrying on if the connection drops. When all
 // are up, sending is finished and the code is used up. Everything it may do is
 // decided by the database (supabase/upload-links.sql), not by this page.
@@ -56,6 +58,37 @@ function h(spec, ...kids) {
   return node;
 }
 
+// Splits what was dropped or chosen at once into jobs: each top folder is a
+// job, or one job per job number found inside it if its folders name several
+// ("Jobs/12345 A/..." and "Jobs/67890 B/..."); loose videos together make one
+// job. found: [{ file, rel }]. Gives [{ job, label, files }]: job is the job
+// number read from the names ('' when none, or when they disagree), label the
+// folder's name.
+export function groupJobs(found) {
+  const tops = new Map();
+  for (const x of found) {
+    const top = x.rel.includes('/') ? x.rel.split('/')[0] : '';
+    if (!tops.has(top)) tops.set(top, []);
+    tops.get(top).push(x);
+  }
+  const out = [];
+  for (const [top, items] of tops) {
+    const jobs = new Map();
+    for (const x of items) { const j = jobFromPath(x.rel); if (!jobs.has(j)) jobs.set(j, []); jobs.get(j).push(x); }
+    const named = [...jobs.keys()].filter(Boolean);
+    if (top && named.length > 1) {
+      // several job folders inside: one job each (videos with no number go with the first)
+      const loose = jobs.get('') || [];
+      named.forEach((j, i) => {
+        const files = [...jobs.get(j), ...(i === 0 ? loose : [])];
+        const folder = files[0].rel.split('/').slice(0, -1).find((s) => jobFromPath(`${s}/x`) === j) || top;
+        out.push({ job: j, label: folder, files });
+      });
+    } else out.push({ job: named.length === 1 ? named[0] : '', label: top, files: items });
+  }
+  return out;
+}
+
 const SAYS = {
   missing: ['This link does not work', 'Check you have the whole link. If it still does not open, ask whoever sent it for a new one.'],
   off: ['This link has been switched off', 'Ask whoever sent it if they still need the footage.'],
@@ -77,7 +110,8 @@ export function startUploadPage(root, { url, key, linkId, fetch: get = (...a) =>
   const saved = `upload:${linkId}`;
   const remembered = () => { try { return JSON.parse(store.getItem(saved) || 'null'); } catch { return null; } };
 
-  let info = null, name = '', code = '', files = []; // files: [{ file, rel, job }]
+  let info = null, name = '', code = '', jobs = []; // jobs: [{ job, label, files: [{ file, rel }], open }]
+  const allFiles = () => jobs.flatMap((j, at) => j.files.map((f) => ({ ...f, job: j.job, at })));
   const page = h('main.up');
   root.replaceChildren(page);
 
@@ -125,58 +159,86 @@ export function startUploadPage(root, { url, key, linkId, fetch: get = (...a) =>
     setTimeout(() => (name ? codeBox : nameBox).focus(), 30);
   }
 
-  // 2. the videos, each with its job number
+  // 2. the jobs: each folder or batch of videos is a section with its job number
   function chooseFiles(error = '') {
     const limit = info.limit || 5 * 1024 ** 3;
     const accept = KINDS.map((k) => `.${k}`).join(',') + ',video/*';
-    const pick = h('input', { type: 'file', multiple: true, accept, hidden: true, onchange: () => { add([...pick.files].map((file) => ({ file, rel: file.name }))); pick.value = ''; } });
-    const pickFolder = h('input', { type: 'file', multiple: true, webkitdirectory: true, hidden: true, onchange: () => { add([...pickFolder.files].map((file) => ({ file, rel: file.webkitRelativePath || file.name }))); pickFolder.value = ''; } });
-    const list = h('ul.up-files'), total = h('div.up-total'), msg = h('p.up-error', { role: 'alert' }, error);
-    const send = h('button.up-btn', { onclick: () => sendAll() }, 'Send Footage');
-    const allJobs = h('input.up-input.up-job', { maxLength: 60, placeholder: 'Job number', 'aria-label': 'Job number for every video', oninput: () => { for (const f of files) f.job = allJobs.value.trim(); paint(); } });
-    const drop = h('div.up-drop', { tabIndex: 0, onclick: () => pick.click(), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick.click(); } } },
-      h('strong', 'Choose videos'), h('span', 'or drop videos or folders here'), pick);
-    drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('on'); });
-    drop.addEventListener('dragleave', () => drop.classList.remove('on'));
-    drop.addEventListener('drop', async (e) => {
-      e.preventDefault(); drop.classList.remove('on');
-      // folders dropped are opened, keeping their names (for the job numbers)
-      const entries = [...(e.dataTransfer.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
-      add(entries.length ? await readEntries(entries) : [...e.dataTransfer.files].map((file) => ({ file, rel: file.name })));
-    });
-    function add(found) {
-      const skipped = [];
-      for (const x of found) {
-        if (!okKind(x.file.name)) { if (!/^\./.test(x.file.name)) skipped.push(x.file.name); continue; }
-        if (files.some((f) => f.rel === x.rel && f.file.size === x.file.size)) continue;
-        files.push({ ...x, job: allJobs.value.trim() || jobFromPath(x.rel) });
+    let into = null; // the job the picker adds to (null: a new job)
+    const pick = h('input', { type: 'file', multiple: true, accept, hidden: true, onchange: () => { take([...pick.files].map((file) => ({ file, rel: file.name })), into); pick.value = ''; } });
+    const pickFolder = h('input', { type: 'file', multiple: true, webkitdirectory: true, hidden: true, onchange: () => { take([...pickFolder.files].map((file) => ({ file, rel: file.webkitRelativePath || file.name })), null); pickFolder.value = ''; } });
+    const sections = h('div.up-jobs'), total = h('div.up-total'), msg = h('p.up-error', { role: 'alert' }, error);
+    const send = h('button.up-btn', { onclick: () => {
+      const missing = jobs.findIndex((j) => !j.job.trim());
+      if (missing >= 0) { jobs[missing].open = true; paint(); msg.textContent = `Type the job number for job ${missing + 1}.`; sections.querySelectorAll('.up-jobno')[missing]?.focus(); return; }
+      sendAll();
+    } }, 'Send Footage');
+    // drops: on the big box a new job; on a job, more videos for it
+    const dropOn = (node, target) => {
+      node.addEventListener('dragover', (e) => { e.preventDefault(); e.stopPropagation(); node.classList.add('on'); });
+      node.addEventListener('dragleave', (e) => { if (!node.contains(e.relatedTarget)) node.classList.remove('on'); });
+      node.addEventListener('drop', async (e) => {
+        e.preventDefault(); e.stopPropagation(); node.classList.remove('on');
+        const entries = [...(e.dataTransfer.items || [])].map((i) => i.webkitGetAsEntry?.()).filter(Boolean);
+        take(entries.length ? await readEntries(entries) : [...e.dataTransfer.files].map((file) => ({ file, rel: file.name })), target());
+      });
+    };
+    const drop = h('div.up-drop', { tabIndex: 0, onclick: () => { into = null; pick.click(); }, onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); into = null; pick.click(); } } },
+      h('strong', jobs.length ? 'Add another job' : 'Add a job'), h('span', 'Drop a job folder or its videos here, or click to choose videos'), pick);
+    dropOn(drop, () => null);
+
+    // adds what was dropped or chosen: as new jobs, or to one job
+    function take(found, job) {
+      const skipped = found.filter((x) => !okKind(x.file.name) && !/^\./.test(x.file.name)).map((x) => x.file.name);
+      found = found.filter((x) => okKind(x.file.name));
+      if (job) {
+        for (const x of found) if (!job.files.some((f) => f.rel === x.rel && f.file.size === x.file.size)) job.files.push(x);
+        job.open = true;
+      } else if (found.length) {
+        for (const j of jobs) j.open = false; // the new one open, the rest folded away
+        for (const g of groupJobs(found)) jobs.push({ ...g, open: true });
       }
       msg.textContent = skipped.length ? `Not a video, so left out: ${skipped.slice(0, 5).join(', ')}${skipped.length > 5 ? ` and ${skipped.length - 5} more` : ''}` : '';
       paint();
     }
+
+    function section(j, i) {
+      const size = j.files.reduce((n, f) => n + f.file.size, 0);
+      const jobNo = h('input.up-input.up-jobno', { value: j.job, maxLength: 60, placeholder: 'Job number', 'aria-label': `Job number for job ${i + 1}`,
+        oninput: () => { j.job = jobNo.value.trim(); box.classList.toggle('up-nojob', !j.job); if (j.job && /job number for job/.test(msg.textContent)) msg.textContent = ''; } });
+      const toggle = h('button.up-fold', { 'aria-expanded': String(j.open), 'aria-label': j.open ? `Fold job ${i + 1}` : `Open job ${i + 1}`, onclick: () => { j.open = !j.open; paint(); } }, h('span.up-chev', '›'));
+      const head = h('div.up-job-head', toggle,
+        h('div.up-job-title', h('b', `Job ${i + 1}`), h('span.up-size', `${j.files.length} ${j.files.length === 1 ? 'video' : 'videos'} · ${showSize(size)}${j.label ? ` · ${j.label}` : ''}`)),
+        jobNo,
+        h('button.up-x', { 'aria-label': `Take out job ${i + 1}`, title: 'Take out this job', onclick: () => { jobs.splice(i, 1); paint(); } }, '×'));
+      const body = j.open ? h('div.up-job-body',
+        h('ul.up-files', ...j.files.map((f, k) => h('li',
+          h('span.up-name', f.file.name, f.rel.includes('/') ? h('small', f.rel.slice(0, f.rel.lastIndexOf('/'))) : null),
+          h('span.up-size', showSize(f.file.size)),
+          h('button.up-x', { 'aria-label': `Take out ${f.file.name}`, title: 'Take out', onclick: () => { j.files.splice(k, 1); if (!j.files.length) jobs.splice(i, 1); paint(); } }, '×')))),
+        h('button.up-link', { onclick: () => { into = j; pick.click(); } }, 'Add more videos to this job')) : null;
+      const box = h(`section.up-job${j.open ? '.open' : ''}${j.job ? '' : '.up-nojob'}`, head, body);
+      dropOn(box, () => j);
+      return box;
+    }
+
     function paint() {
-      const sum = files.reduce((n, f) => n + f.file.size, 0), over = sum > limit;
-      list.replaceChildren(...files.map((f, i) => {
-        const folder = f.rel.includes('/') ? f.rel.slice(0, f.rel.lastIndexOf('/')) : '';
-        const job = h('input.up-input.up-job', { value: f.job, maxLength: 60, placeholder: 'Job number', 'aria-label': `Job number for ${f.file.name}`, oninput: () => { f.job = job.value.trim(); } });
-        return h('li', h('span.up-name', f.file.name, folder ? h('small', folder) : null), h('span.up-size', showSize(f.file.size)), job,
-          h('button.up-x', { 'aria-label': `Take out ${f.file.name}`, title: 'Take out', onclick: () => { files.splice(i, 1); paint(); } }, '×'));
-      }));
+      const sum = allFiles().reduce((n, f) => n + f.file.size, 0), count = allFiles().length, over = sum > limit;
+      sections.replaceChildren(...jobs.map(section));
+      drop.querySelector('strong').textContent = jobs.length ? 'Add another job' : 'Add a job';
       total.replaceChildren(h('div.up-bar', h('i', { style: `width:${Math.min(100, (sum / limit) * 100)}%` })),
-        h('span', files.length ? `${files.length} ${files.length === 1 ? 'video' : 'videos'}, ${showSize(sum)} of ${showSize(limit)}` : `Up to ${showSize(limit)} in all`));
+        h('span', count ? `${jobs.length} ${jobs.length === 1 ? 'job' : 'jobs'}, ${count} ${count === 1 ? 'video' : 'videos'}, ${showSize(sum)} of ${showSize(limit)}` : `Up to ${showSize(limit)} in all`));
       total.classList.toggle('over', over);
       if (over) msg.textContent = `That is more than ${showSize(limit)}. Take some out, and ask ${info.org} for another code for the rest.`;
       else if (/more than/.test(msg.textContent)) msg.textContent = '';
-      if (files.length > 50) msg.textContent = 'Up to 50 videos at a time. Take some out, and ask for another code for the rest.';
-      send.disabled = !files.length || over || files.length > 50;
-      allJobRow.hidden = files.length < 2;
+      if (count > 50) msg.textContent = 'Up to 50 videos at a time. Take some out, and ask for another code for the rest.';
+      send.disabled = !count || over || count > 50;
     }
-    const allJobRow = h('label.up-all', h('span', 'Same job number for every video'), allJobs);
-    show(h('p', `Sending as ${name}.`), drop,
-      h('div.up-more', h('button.up-link', { onclick: () => pickFolder.click() }, 'Choose a folder instead'), pickFolder),
-      allJobRow, list, total, msg,
-      h('p.up-small', 'Give each video its job number. It is filled in where the folder or file name starts with one; check them, and leave one empty if you do not know it.'),
-      h('p.up-small', 'You can send once with this code. Check you have every video before you press Send Footage.'), send);
+    show(h('p', `Sending as ${name}.`),
+      h('p.up-small', 'Add each job separately: drop one job\'s folder (or its videos) at a time, and each becomes its own job below. Check the job number at the top of each one.'),
+      sections, drop,
+      h('div.up-more', h('button.up-link', { onclick: () => pickFolder.click() }, 'Choose a job folder'), pickFolder),
+      total, msg,
+      h('p.up-small', 'You can send once with this code. Check you have every job before you press Send Footage.'), send);
     paint();
   }
 
@@ -199,9 +261,12 @@ export function startUploadPage(root, { url, key, linkId, fetch: get = (...a) =>
 
   // 3. sending
   async function sendAll() {
+    const files = allFiles();
     const rows = new Map(files.map((f) => [f, { bar: h('i'), note: h('span.up-size', 'Waiting') }]));
     const status = h('p', 'Sending… Keep this page open until it says the footage is sent.');
-    show(status, h('ul.up-files.up-sending', ...files.map((f) => { const r = rows.get(f); return h('li', h('span.up-name', f.file.name, h('small', f.job ? `Job ${f.job}` : 'No job number')), r.note, h('div.up-bar', r.bar)); })));
+    show(status, h('div.up-jobs.up-sending', ...jobs.map((j, i) => h('section.up-job.open',
+      h('div.up-job-head', h('div.up-job-title', h('b', `Job ${j.job}`), h('span.up-size', `${j.files.length} ${j.files.length === 1 ? 'video' : 'videos'}`))),
+      h('ul.up-files', ...files.filter((f) => f.at === i).map((f) => { const r = rows.get(f); return h('li', h('span.up-name', f.file.name), r.note, h('div.up-bar', r.bar)); }))))));
     let r;
     try {
       r = await call('upload_link_start', { p_link: linkId, p_code: code, p_name: name, p_files: files.map((f) => ({ name: f.file.name, size: f.file.size, job: f.job || '' })), p_session: remembered()?.session || null });
